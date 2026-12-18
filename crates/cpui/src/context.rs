@@ -49,6 +49,18 @@ use crate::wrap::Wrapped;
 /// A multiline input's lines, what they were wrapped from, and the frame it was last seen.
 pub(crate) type KeptLines = (Wrapped, Vec<(usize, usize)>, u64);
 
+/// An input's caret, where it is drawn, the column a run of vertical moves keeps, and the frame
+/// last used.
+pub(crate) struct Caret {
+    pub(crate) cursor: Cursor,
+    /// The caret's rectangle in window logical pixels.
+    pub(crate) rect: Rect,
+    /// The caret a vertical move left, and the column it keeps in logical pixels; `None` after any
+    /// other move or edit.
+    pub(crate) goal: Option<(Cursor, f32)>,
+    pub(crate) seen: u64,
+}
+
 /// Nodes built under a scoped theme.
 pub(crate) struct ThemeScope {
     pub(crate) nodes: std::ops::Range<u32>,
@@ -623,8 +635,8 @@ pub struct Context {
     /// Widgets that asked for pinches, and the one this frame's pinch zooms.
     pub(crate) pinchers: Vec<Id>,
     pub(crate) pinched: Option<Id>,
-    /// Input selection, scroll offset and frame last used.
-    pub(crate) carets: IdMap<Id, (Cursor, Rect, u64)>,
+    /// Input selection, its rectangle, preferred column and frame last used.
+    pub(crate) carets: IdMap<Id, Caret>,
     /// Input undo histories, made by the first edit, and frame last used.
     pub(crate) histories: IdMap<Id, (History, u64)>,
     /// Lines of multiline inputs, with the text they were wrapped from, and the frame last seen.
@@ -746,6 +758,10 @@ pub struct Context {
     /// Window size of the last pass; a change invalidates widget positions.
     built_size: Option<(f32, f32)>,
     last_pointer: Option<(f32, f32)>,
+    /// The pointer of the frame before, to tell which way it is moving.
+    pointer_before: Option<(f32, f32)>,
+    /// When the pointer last moved to another point, and how far it moved then.
+    pointer_move: Option<(Instant, (f32, f32))>,
 
     /// Rects drawn along with the background fill.
     pub(crate) base: Vec<(Rect, Color)>,
@@ -1025,6 +1041,8 @@ impl Context {
             touch_scrolling: false,
             built_size: None,
             last_pointer: None,
+            pointer_before: None,
+            pointer_move: None,
             base: Vec::new(),
             based: Vec::new(),
             chain: Vec::new(),
@@ -1394,6 +1412,12 @@ impl Context {
         self.repaint = false;
         self.relayout = false;
         self.fade_theme();
+        let pointer = self.input.pointer;
+        if let (Some(from), Some(to)) = (self.last_pointer, pointer)
+            && from != to
+        {
+            self.pointer_move = Some((now, (to.0 - from.0, to.1 - from.1)));
+        }
         let input = &self.input;
         let dragged = input.down && !self.touch_scrolling && input.pointer != self.last_pointer;
         self.settle = input.pressed
@@ -1414,6 +1438,7 @@ impl Context {
             || input.file_dialog.is_some()
             || input.file_dialog_unavailable.is_some()
             || input.pinch.is_some();
+        self.pointer_before = self.last_pointer;
         self.last_pointer = input.pointer;
         // Press and release in one frame: release first if still held, else it is a full click.
         let release_first = input.pressed && input.released && input.down;
@@ -1665,7 +1690,7 @@ impl Context {
         }
         let frame = self.frames;
         self.anims.retain(|_, &mut (_, seen)| seen == frame);
-        self.carets.retain(|_, &mut (_, _, seen)| seen == frame);
+        self.carets.retain(|_, caret| caret.seen == frame);
         // Gone or without the focus, an input shows its caret again when it next has it.
         let held = |id: &Id| self.focus == Some(*id) && self.carets.contains_key(id);
         self.followed.input = self.followed.input.filter(held);
@@ -2042,6 +2067,17 @@ impl Context {
 
     pub(crate) fn now(&self) -> Instant {
         self.last_time.unwrap_or_else(Instant::now)
+    }
+
+    /// How far the pointer moved from the frame before to this one, when it was there in both.
+    pub(crate) fn pointer_step(&self) -> Option<(f32, f32)> {
+        let (from, to) = (self.pointer_before?, self.input.pointer?);
+        Some((to.0 - from.0, to.1 - from.1))
+    }
+
+    /// When the pointer last moved to another point, and how far it moved then.
+    pub(crate) fn pointer_move(&self) -> Option<(Instant, (f32, f32))> {
+        self.pointer_move
     }
 
     /// Stops a fling or wheel glide of the scroll area `id`, which a scrollbar or code scrolls
